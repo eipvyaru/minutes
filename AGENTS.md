@@ -5,15 +5,15 @@
 Проектный экземпляр `PROJECT_ROOT/AGENTS.md`. Эталон `C:\_Codex\standards\project-development` доступен для чтения; менять его при работе над проектом запрещено. Параметры проекта:
 
 ```text
-PROJECT_ID: minutes
+PROJECT_ID: DZ07
 PROJECT_ROOT: C:\_Codex\minutes
 GIT_ROOT: C:\_Codex\minutes
-PROJECT_PROFILE: UNKNOWN
+PROJECT_PROFILE: LEARNING
 DEVELOPMENT_STANDARD_VERSION: 1.16.8
 STANDARD_REF: 2aa170d2838f88431093c1187330fc3e205cb0c4
-TECH_STACK_FILE: UNKNOWN
-TASK_FILE: UNKNOWN
-TASK_STATE_FILE: UNKNOWN
+TECH_STACK_FILE: TECH_STACK.md
+TASK_FILE: docs/tasks/05_TECHNICAL_ASSIGNMENT_R1.md
+TASK_STATE_FILE: docs/tasks/DZ07-R1_TASK_STATE.md
 ```
 
 ## 1. Полномочия и baseline
