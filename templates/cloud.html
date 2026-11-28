@@ -1,0 +1,94 @@
+(() => {
+  const section = document.createElement('section');
+  section.setAttribute('aria-label', 'Импорт с Яндекс Диска');
+  section.innerHTML = `
+    <h2>Яндекс Диск</h2>
+    <form id="cloud-public">
+      <label>Публичная ссылка <input type="url" name="url" required maxlength="2048"></label>
+      <button>Импортировать</button>
+    </form>
+    <form id="cloud-private">
+      <button type="button" id="cloud-list">Показать файлы</button>
+      <label>Файл из /minutes-ai-run
+        <select name="resource" required disabled><option value="">Выберите файл</option></select>
+      </label>
+      <button disabled>Импортировать выбранное</button>
+    </form>
+    <p><label><input type="checkbox" id="cloud-enabled"> Сканировать новые файлы</label></p>
+    <p id="cloud-state" role="status"></p>
+    <p id="cloud-message" role="status"></p>`;
+  const main = document.querySelector('main');
+  main.insertBefore(section, main.querySelector('#recordings'));
+  const status = section.querySelector('#cloud-state');
+  const message = section.querySelector('#cloud-message');
+  const toggle = section.querySelector('#cloud-enabled');
+  const publicForm = section.querySelector('#cloud-public');
+  const privateForm = section.querySelector('#cloud-private');
+  const selector = privateForm.elements.resource;
+  const privateSubmit = privateForm.querySelector('button:not([type])');
+
+  async function request(path, method = 'GET', body) {
+    const options = { method, cache: 'no-store' };
+    if (body !== undefined) {
+      options.headers = {'Content-Type': 'application/json', 'X-CSRF-Token': csrf};
+      options.body = JSON.stringify(body);
+    }
+    const response = await fetch('/api/v1/' + path, options);
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail?.message || 'Запрос не выполнен.');
+    return result;
+  }
+
+  async function enqueue(path, body) {
+    try {
+      await request(path, 'POST', body);
+      location.reload();
+    } catch (error) {
+      message.textContent = error.message;
+    }
+  }
+
+  publicForm.onsubmit = (event) => {
+    event.preventDefault();
+    enqueue('recordings/import/public', {url: publicForm.elements.url.value});
+  };
+  privateForm.onsubmit = (event) => {
+    event.preventDefault();
+    enqueue('recordings/import/yadisk', {resource_id: selector.value});
+  };
+  section.querySelector('#cloud-list').onclick = async () => {
+    try {
+      const {files} = await request('yadisk/files');
+      selector.replaceChildren(new Option('Выберите файл', ''));
+      for (const file of files) selector.add(new Option(file.name, file.resource_id));
+      privateSubmit.disabled = selector.disabled = files.length === 0;
+      message.textContent = files.length ? '' : 'В папке нет поддерживаемых файлов.';
+    } catch (error) {
+      privateSubmit.disabled = selector.disabled = true;
+      message.textContent = error.message;
+    }
+  };
+
+  function showScan(scan) {
+    toggle.checked = scan.enabled;
+    const actual = scan.actual_interval === null ? null : Math.round(scan.actual_interval);
+    const label = scan.suspended ? 'Сканирование приостановлено.' :
+                  scan.enabled ? 'Сканирование включено.' : 'Сканирование выключено.';
+    status.textContent = label + (scan.enabled ? ' Настроенный интервал ' + scan.nominal_interval + ' с.' : '') +
+      (scan.enabled && actual !== null ? ' Последний интервал ' + actual + ' с.' : '') +
+      (scan.error ? ' ' + scan.error : '');
+  }
+  async function refreshScan() {
+    if (toggle.disabled) return;
+    try { showScan(await request('scanner')); }
+    catch { status.textContent = 'Статус сканирования недоступен.'; }
+  }
+  toggle.onchange = async () => {
+    toggle.disabled = true;
+    try { showScan(await request('scanner', 'PUT', {enabled: toggle.checked})); }
+    catch (error) { message.textContent = error.message; }
+    finally { toggle.disabled = false; refreshScan(); }
+  };
+  refreshScan();
+  setInterval(refreshScan, 5000);
+})();

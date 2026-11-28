@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!requirements.lock
+!src/
+!src/**
+!templates/
+!templates/**
+!tests/
+!tests/**
+**/__pycache__/
+**/*.pyc
+**/.env*

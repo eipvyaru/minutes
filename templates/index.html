@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Minutes AI</title>
+<style>
+body{font:17px system-ui;background:#f4f3ef;color:#20332e;margin:0}main{max-width:960px;margin:auto;padding:40px 20px}h1{font:48px Georgia}button{background:#1d6550;color:white;border:0;padding:12px 20px;border-radius:6px;cursor:pointer}article{background:white;padding:24px;margin:18px 0;border-radius:10px}a{color:#1d6550}progress{width:100%}.summary section{margin:14px 0}.summary h3{margin:0 0 5px;font-size:1.05rem}.summary p{margin:4px 0}.artifacts{display:flex;gap:20px;margin:15px 0}.stage-detail{color:#46645a}.error{color:#a12929}
+</style>
+<main><h1>Minutes AI</h1><p>Протокол совещания из аудио или видео</p>
+<input type="file" id="file" accept=".mp3,.m4a,.mp4a,.mp4,.webm"><button id="upload">Загрузить запись</button>
+<p id="message" role="status"></p><progress id="progress" value="0" max="100" hidden></progress>
+<section id="recordings">{% for r in recordings %}<article data-recording="{{r.id}}"><h2>{{r.filename}}</h2><p class="stage" role="status">{{status_names.get(r.status, r.status)}}</p><p class="stage-detail"></p>{% if r.error %}<p class="error">{{r.error}}</p>{% endif %}
+<p class="metadata"></p>
+<div class="summary"></div>
+{% if r.segment_count %}<form class="reanalyze" data-id="{{r.id}}"><label>Уточнение темы <input name="instruction" maxlength="500"></label><button type="submit">Повторить анализ</button></form>{% endif %}
+<div class="artifacts">{% if r.document %}<a data-docx href="/api/v1/recordings/{{r.id}}/minutes">Скачать DOCX</a>{% endif %}
+{% if r.segment_count and r.completed_segments==r.segment_count %}<a data-txt href="/api/v1/recordings/{{r.id}}/transcript">Скачать TXT</a>{% endif %}</div>
+<button data-delete="{{r.id}}">Удалить</button></article>{% endfor %}</section></main>
+<script>
+const csrf={{csrf|tojson}};
+{% include 'cloud.html' %}
+let uploadActive=false;
+async function fileDigest(file){const blocks=[];for(let offset=0;offset<file.size;offset+=4*1024*1024){const bytes=await file.slice(offset,offset+4*1024*1024).arrayBuffer();blocks.push(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)))}const joined=new Uint8Array(blocks.length*32);blocks.forEach((block,index)=>joined.set(block,index*32));return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',joined))).map(x=>x.toString(16).padStart(2,'0')).join('')}
+document.querySelector('#upload').onclick=async()=>{
+const file=document.querySelector('#file').files[0];if(!file)return;
+const message=document.querySelector('#message'), progress=document.querySelector('#progress');progress.hidden=false;uploadActive=true;
+try{
+message.textContent='Проверяем файл';const digest=await fileDigest(file);const key='minutes-upload-'+file.name+'-'+file.size+'-'+digest;let id=sessionStorage.getItem(key);
+if(id){const state=await fetch('/api/v1/uploads/'+id);if(state.status===404){sessionStorage.removeItem(key);id=null}}
+if(!id){const started=await fetch('/api/v1/uploads',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({filename:file.name,size:file.size})});if(!started.ok)throw Error('Не удалось начать загрузку');id=(await started.json()).id;sessionStorage.setItem(key,id)}
+const state=await fetch('/api/v1/uploads/'+id);if(!state.ok)throw Error('Сессия загрузки недоступна');let offset=(await state.json()).offset;message.textContent='Загружаем файл';
+while(offset<file.size){const end=Math.min(file.size,offset+4*1024*1024);const reply=await fetch('/api/v1/uploads/'+id,{method:'PATCH',headers:{'X-CSRF-Token':csrf,'Upload-Offset':String(offset)},body:file.slice(offset,end)});if(!reply.ok)throw Error('Загрузка прервана. Повторите её с тем же файлом');offset=(await reply.json()).offset;progress.value=offset/file.size*100}
+const done=await fetch('/api/v1/uploads/'+id+'/complete',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({size:file.size,tree_sha256:digest})});if(!done.ok)throw Error('Проверка файла не пройдена');sessionStorage.removeItem(key);uploadActive=false;location.reload();
+}catch(error){message.textContent=error.message}
+};
+document.querySelectorAll('[data-delete]').forEach(b=>b.onclick=async()=>{if(!confirm('Удалить запись и все материалы?'))return;const r=await fetch('/api/v1/recordings/'+b.dataset.delete,{method:'DELETE',headers:{'X-CSRF-Token':csrf}});if(r.ok)location.reload()});
+document.querySelectorAll('.reanalyze').forEach(form=>form.onsubmit=async event=>{event.preventDefault();const r=await fetch('/api/v1/recordings/'+form.dataset.id+'/reanalyze',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({instruction:form.elements.instruction.value})});document.querySelector('#message').textContent=r.ok?'Повторный анализ запущен':'Не удалось запустить повторный анализ'});
+const names={RECEIVING:'Получение файла',RECEIVED:'Ожидает обработки',SEGMENTING:'Выделение аудио',TRANSCRIBING:'Распознавание речи',ANALYZING:'Анализ совещания',COMPLETED:'Протокол готов',WAITING_BUDGET:'Ожидание анализа',FAILED_RETRYABLE:'Ошибка обработки',FAILED:'Ошибка обработки'};
+function showMinutes(target, minutes){target.replaceChildren();const sections=[['Краткое содержание',minutes.brief],['Решения',minutes.decisions],['Задачи',minutes.tasks],['Открытые вопросы',minutes.open_questions],['Прочие наблюдения',minutes.other_findings],['Обсуждение по темам',minutes.discussion]];for(const [title,items] of sections){const section=document.createElement('section'),heading=document.createElement('h3'),body=document.createElement('p');heading.textContent=title;body.textContent=typeof items==='string'?items:(items||[]).map(item=>item.text||item.action).join('; ')||'Не указано в записи';section.append(heading,body);target.append(section)}}
+async function refresh(){try{const response=await fetch('/api/v1/recordings',{cache:'no-store'});if(!response.ok)return;const rows=await response.json();if(rows.length!==document.querySelectorAll('[data-recording]').length){if(!uploadActive)location.reload();return}for(const row of rows){const card=document.querySelector('[data-recording="'+row.id+'"]');if(!card)continue;card.querySelector('.stage').textContent=names[row.status]||row.status;const detail=card.querySelector('.stage-detail');detail.textContent=row.status==='TRANSCRIBING'&&row.segment_count?row.completed_segments+' из '+row.segment_count+' фрагментов распознано':row.status==='SEGMENTING'?'Подготавливаем аудио для распознавания':row.status==='FAILED_RETRYABLE'?row.error||'Повторяем этап обработки':row.status==='COMPLETED'?'Скачайте протокол и стенограмму':'';const duration=row.duration_seconds?Math.floor(row.duration_seconds/60)+' мин '+row.duration_seconds%60+' сек':'';card.querySelector('.metadata').textContent='Загружено '+new Date(row.created*1000).toLocaleString('ru-RU')+(duration?' · Длительность '+duration:'');const artifacts=card.querySelector('.artifacts');if(row.segment_count&&row.completed_segments===row.segment_count&&!artifacts.querySelector('[data-txt]')){const link=document.createElement('a');link.dataset.txt='';link.href='/api/v1/recordings/'+row.id+'/transcript';link.textContent='Скачать TXT';artifacts.append(link)}if(row.segment_count&&row.completed_segments===row.segment_count&&!card.querySelector('.reanalyze'))location.reload();if(row.document&&!artifacts.querySelector('[data-docx]')){const link=document.createElement('a');link.dataset.docx='';link.href='/api/v1/recordings/'+row.id+'/minutes';link.textContent='Скачать DOCX';artifacts.prepend(link)}if(row.minutes_json){try{showMinutes(card.querySelector('.summary'),JSON.parse(row.minutes_json))}catch{}}}}catch{}}
+refresh();setInterval(refresh,3000);
+</script></html>

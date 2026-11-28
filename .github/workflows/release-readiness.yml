@@ -1,0 +1,61 @@
+name: Release readiness
+
+'on':
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Exact 40-character commit SHA of the candidate
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: dz07-release-readiness
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify owner, protected branch and exact successful CI
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.release_sha }}
+          RELEASE_BRANCH: ${{ vars.DZ07_RELEASE_BRANCH }}
+          RELEASE_OWNER: ${{ vars.DZ07_RELEASE_OWNER }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_OWNER" && test -n "$RELEASE_BRANCH"
+          test "$GITHUB_ACTOR" = "$RELEASE_OWNER"
+          test "$GITHUB_TRIGGERING_ACTOR" = "$RELEASE_OWNER"
+          test "$GITHUB_REF" = "refs/heads/$RELEASE_BRANCH"
+          test "$GITHUB_REF_PROTECTED" = true
+          [[ $EXPECTED_SHA =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+          ci_run=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f head_sha="$EXPECTED_SHA" -f branch="$RELEASE_BRANCH" -f event=push -f per_page=10)
+          jq -e --arg sha "$EXPECTED_SHA" --arg branch "$RELEASE_BRANCH" --arg repository "$GITHUB_REPOSITORY" '
+            [.workflow_runs[] | select(.head_sha == $sha and .head_branch == $branch
+              and .event == "push" and .head_repository.full_name == $repository)] |
+            first | .status == "completed" and .conclusion == "success"
+          ' <<<"$ci_run" >/dev/null
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare verified artifact without contacting production
+        run: bash deploy/scripts/prepare-release.sh "$GITHUB_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: minutes-${{ github.sha }}
+          path: |
+            .runtime/artifacts/minutes-${{ github.sha }}.tar.gz
+            .runtime/artifacts/minutes-${{ github.sha }}.tar.gz.sha256
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7

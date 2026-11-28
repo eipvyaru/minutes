@@ -1,0 +1,21 @@
+[Unit]
+Description=Minutes AI worker
+After=network.target
+
+[Service]
+User=minutes
+Group=minutes
+WorkingDirectory=/var/www/minutes/current
+EnvironmentFile=/etc/minutes/app.env
+ExecStart=/var/www/minutes/current/.venv/bin/python -m minutes.worker
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/minutes /var/cache/minutes
+MemoryMax=384M
+CPUQuota=30%
+
+[Install]
+WantedBy=multi-user.target

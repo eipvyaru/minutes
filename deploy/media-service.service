@@ -1,0 +1,21 @@
+[Unit]
+Description=Shared Media Service
+After=network.target
+
+[Service]
+User=media-service
+Group=media-service
+WorkingDirectory=/var/www/media-service/current
+EnvironmentFile=/etc/media-service/app.env
+ExecStart=/var/www/media-service/current/.venv/bin/uvicorn media_service.main:create_app --factory --host 127.0.0.1 --port 8798
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/media-service /var/cache/media-service
+MemoryMax=384M
+CPUQuota=30%
+
+[Install]
+WantedBy=multi-user.target

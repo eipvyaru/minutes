@@ -1,0 +1,103 @@
+name: dz07-minutes
+
+x-runtime: &runtime
+  platform: linux/amd64
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+
+services:
+  app:
+    <<: *runtime
+    image: dz07-minutes-app:local
+    build:
+      context: .
+      target: app
+    environment:
+      MINUTES_DATA_DIR: /data
+      YANDEX_DISK_OAUTH_TOKEN: ${YANDEX_DISK_OAUTH_TOKEN:-}
+    volumes:
+      - type: bind
+        source: ./data/minutes
+        target: /data
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:8797:8797"
+    networks: [private, egress]
+    cpus: 0.25
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8797/readyz', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  worker:
+    <<: *runtime
+    image: dz07-minutes-app:local
+    pull_policy: never
+    command: ["python", "-m", "minutes.worker"]
+    environment:
+      MINUTES_DATA_DIR: /data
+      ASR_SERVICE_URL: http://asr:8796
+      ASR_SERVICE_TOKEN: ${ASR_SERVICE_TOKEN:?Configure the shared ASR token}
+      MEDIA_SERVICE_URL: http://media-service:8798
+      MEDIA_SERVICE_TOKEN: ${MEDIA_SERVICE_TOKEN:?Configure the media token}
+      YANDEX_DISK_OAUTH_TOKEN: ${YANDEX_DISK_OAUTH_TOKEN:-}
+      YANDEX_DISK_FOLDER: ${YANDEX_DISK_FOLDER:-/minutes-ai-run}
+      YANDEX_DISK_SCAN_INTERVAL_SECONDS: ${YANDEX_DISK_SCAN_INTERVAL_SECONDS:-10}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_ACTIVE_MODEL: ${LLM_ACTIVE_MODEL:-anthropic/claude-haiku-5.5}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.kodikrouter.ru/v1}
+      LLM_PAID_ENABLED: ${LLM_PAID_ENABLED:-false}
+      LLM_MAX_ATTEMPT_KOPECKS: ${LLM_MAX_ATTEMPT_KOPECKS:-0}
+    volumes:
+      - type: bind
+        source: ./data/minutes
+        target: /data
+        bind:
+          create_host_path: false
+    networks: [private, egress, shared-asr]
+    cpus: 0.25
+    mem_limit: 384m
+    depends_on:
+      app:
+        condition: service_healthy
+      media-service:
+        condition: service_healthy
+
+  media-service:
+    <<: *runtime
+    image: dz07-minutes-media:local
+    build:
+      context: .
+      target: media
+    environment:
+      MEDIA_DATA_DIR: /media-data
+      MEDIA_SERVICE_TOKEN: ${MEDIA_SERVICE_TOKEN:?Configure the media token}
+    volumes:
+      - type: bind
+        source: ./data/media
+        target: /media-data
+        bind:
+          create_host_path: false
+    networks: [private]
+    cpus: 0.5
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8798/ready', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+networks:
+  private:
+    internal: true
+  egress:
+  shared-asr:
+    external: true
+    name: ai-run-internal-services
