@@ -124,6 +124,28 @@ class JobQueue:
             now,
         )
 
+    def requeue_failed(self, key: str, *, now: float | None = None) -> bool:
+        """Reopen an exhausted retryable job while preserving its attempt count."""
+        with closing(self._connect()) as db, db:
+            now = time.time() if now is None else now
+            result = db.execute("""
+                UPDATE jobs SET state='pending', available_at=?
+                WHERE job_key=? AND state='failed'
+            """, (now, key))
+            return result.rowcount == 1
+
+    def cap_pending_delay(self, stage: str, max_delay: float, *, now: float | None = None) -> int:
+        """Shorten already scheduled jobs to the current stage retry policy."""
+        if not stage or not math.isfinite(max_delay) or max_delay < 0:
+            raise ValueError("invalid stage or maximum delay")
+        with closing(self._connect()) as db, db:
+            now = time.time() if now is None else now
+            result = db.execute("""
+                UPDATE jobs SET available_at=?
+                WHERE stage=? AND state='pending' AND available_at>?
+            """, (now + max_delay, stage, now + max_delay))
+            return result.rowcount
+
     def cancel(self, key: str) -> bool:
         with closing(self._connect()) as db, db:
             result = db.execute("""

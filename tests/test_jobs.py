@@ -39,6 +39,24 @@ class JobQueueTests(unittest.TestCase):
         self.assertTrue(self.queue.fail(retry, max_failures=2, retry_delay=3, now=16))
         self.assertIsNone(self.queue.claim(now=30, lease_seconds=10))
 
+    def test_exhausted_transient_job_can_be_reopened_without_losing_attempt_history(self):
+        self.queue.enqueue("cloud-recording:initial", "cloud")
+        first = self.queue.claim(now=10, lease_seconds=10)
+        self.assertTrue(self.queue.fail(first, max_failures=1, retry_delay=30, now=11))
+        self.assertIsNone(self.queue.claim(now=41, lease_seconds=10))
+        self.assertTrue(self.queue.requeue_failed(first.key, now=42))
+        resumed = self.queue.claim(now=42, lease_seconds=10)
+        self.assertEqual((resumed.stage, resumed.failures), ("cloud", 1))
+
+    def test_current_cloud_retry_policy_shortens_existing_long_wait(self):
+        self.queue.enqueue("cloud-recording:initial", "cloud")
+        job = self.queue.claim(now=100, lease_seconds=10)
+        self.assertTrue(self.queue.fail(job, max_failures=10000, retry_delay=300, now=101))
+        self.assertEqual(self.queue.cap_pending_delay("cloud", 15, now=102), 1)
+        self.assertIsNone(self.queue.claim(now=116, lease_seconds=10))
+        retry = self.queue.claim(now=117, lease_seconds=10)
+        self.assertEqual(retry.key, "cloud-recording:initial")
+
     def test_cancel_invalidates_lease_and_blocks_duplicate(self):
         job_id = self.queue.enqueue("recording-1", "receiving")
         job = self.queue.claim(now=10, lease_seconds=10)

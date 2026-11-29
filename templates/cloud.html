@@ -1,29 +1,21 @@
 (() => {
-  const section = document.createElement('section');
-  section.setAttribute('aria-label', 'Импорт с Яндекс Диска');
-  section.innerHTML = `
-    <h2>Яндекс Диск</h2>
-    <form id="cloud-public">
-      <label>Публичная ссылка <input type="url" name="url" required maxlength="2048"></label>
-      <button>Импортировать</button>
-    </form>
-    <form id="cloud-private">
-      <button type="button" id="cloud-list">Показать файлы</button>
-      <label>Файл из /minutes-ai-run
-        <select name="resource" required disabled><option value="">Выберите файл</option></select>
-      </label>
-      <button disabled>Импортировать выбранное</button>
-    </form>
-    <p><label><input type="checkbox" id="cloud-enabled"> Сканировать новые файлы</label></p>
-    <p id="cloud-state" role="status"></p>
-    <p id="cloud-message" role="status"></p>`;
-  const main = document.querySelector('main');
-  main.insertBefore(section, main.querySelector('#recordings'));
+  const cloudControls = document.createElement('div');
+  cloudControls.innerHTML = `
+    <form id="cloud-public" class="cloud-public-row"><input aria-label="Публичная ссылка Яндекс Диска" type="url" name="url" placeholder="Вставьте публичную ссылку" required maxlength="2048"><button>Импортировать</button></form>
+    <form id="cloud-private" class="cloud-private-row"><button type="button" id="cloud-list">Показать файлы</button><select name="resource" aria-label="Файл в каталоге Яндекс Диска" required disabled><option value="">Файл из /minutes-ai-run</option></select><button disabled>Импортировать выбранное</button></form>
+    `;
+  document.querySelector('#pane-public').append(cloudControls.querySelector('#cloud-public'));
+  document.querySelector('#pane-yadisk').append(cloudControls.querySelector('#cloud-private'));
+  const section = document.querySelector('.add-panel');
+  const message = document.createElement('p');
+  message.id = 'cloud-message';
+  message.className = 'cloud-message';
+  message.setAttribute('role', 'status');
+  document.querySelector('.tab-content').after(message);
   const status = section.querySelector('#cloud-state');
-  const message = section.querySelector('#cloud-message');
   const toggle = section.querySelector('#cloud-enabled');
-  const publicForm = section.querySelector('#cloud-public');
-  const privateForm = section.querySelector('#cloud-private');
+  const publicForm = document.querySelector('#cloud-public');
+  const privateForm = document.querySelector('#cloud-private');
   const selector = privateForm.elements.resource;
   const privateSubmit = privateForm.querySelector('button:not([type])');
 
@@ -56,7 +48,7 @@
     event.preventDefault();
     enqueue('recordings/import/yadisk', {resource_id: selector.value});
   };
-  section.querySelector('#cloud-list').onclick = async () => {
+  document.querySelector('#cloud-list').onclick = async () => {
     try {
       const {files} = await request('yadisk/files');
       selector.replaceChildren(new Option('Выберите файл', ''));

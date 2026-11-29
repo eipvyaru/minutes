@@ -26,6 +26,8 @@ RUN apt-get update \
 
 FROM ffmpeg AS media
 COPY src/media_service/ ./src/media_service/
+COPY src/minutes/__init__.py ./src/minutes/__init__.py
+COPY src/minutes/observability.py ./src/minutes/observability.py
 USER 10001:10001
 EXPOSE 8798
 CMD ["python", "-m", "uvicorn", "media_service.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8798", "--no-access-log"]

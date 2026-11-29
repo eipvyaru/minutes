@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from hashlib import sha256
 import json
+import logging
 from pathlib import Path
 import re
 from shutil import disk_usage, rmtree
@@ -16,6 +18,7 @@ from .processing import MediaError, OUTPUT_BYTES, ProcessingStopped, Tools, proc
 RETENTION_SECONDS = 48 * 60 * 60
 DISK_RESERVE = 256 * 1024 * 1024 + 3 * OUTPUT_BYTES
 JOB_ID = re.compile(r"[a-f0-9]{32}")
+logger = logging.getLogger("media.store")
 
 
 class MediaStore:
@@ -24,9 +27,22 @@ class MediaStore:
         self.tools = tools
         self.lock = RLock()
         self.records: dict[str, dict] = {}
+        self.cancelled_keys: dict[tuple[str, str], float] = {}
         self.active: str | None = None
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         for path in self.root.iterdir():
+            if (path.name.startswith("cancelled-") and path.suffix == ".json"
+                    and not path.is_symlink() and path.is_file()):
+                try:
+                    marker = json.loads(path.read_text(encoding="utf-8"))
+                    identity = (marker["owner"], marker["key"])
+                    if marker["expires_at"] > time.time():
+                        self.cancelled_keys[identity] = marker["expires_at"]
+                    else:
+                        path.unlink(missing_ok=True)
+                except (OSError, KeyError, TypeError, json.JSONDecodeError):
+                    path.unlink(missing_ok=True)
+                continue
             if not JOB_ID.fullmatch(path.name) or path.is_symlink() or not path.is_dir():
                 continue
             state = path / "state.json"
@@ -50,6 +66,30 @@ class MediaStore:
         temporary.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
         temporary.replace(directory / "state.json")
 
+    def _save_cancelled_key(self, owner: str, key: str, expires_at: float) -> None:
+        digest = sha256((owner + "\0" + key).encode("utf-8")).hexdigest()
+        marker = self.root / f"cancelled-{digest}.json"
+        temporary = marker.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"owner": owner, "key": key, "expires_at": expires_at}),
+                             encoding="utf-8")
+        temporary.replace(marker)
+
+    def _cancelled(self, owner: str, key: str) -> bool:
+        expires_at = self.cancelled_keys.get((owner, key))
+        if expires_at is None:
+            return False
+        if expires_at > time.time():
+            return True
+        self.cancelled_keys.pop((owner, key), None)
+        digest = sha256((owner + "\0" + key).encode("utf-8")).hexdigest()
+        (self.root / f"cancelled-{digest}.json").unlink(missing_ok=True)
+        return False
+
+    def ensure_key_active(self, owner: str, key: str) -> None:
+        with self.lock:
+            if self._cancelled(owner, key):
+                raise MediaError("expired", "Задание обработки удалено.")
+
     def existing(self, owner: str, key: str) -> str | None:
         with self.lock:
             for job_id, record in self.records.items():
@@ -60,12 +100,6 @@ class MediaStore:
 
     def new_upload(self, owner: str, content_length: int = 0) -> tuple[str, Path]:
         with self.lock:
-            active = [
-                record for record in self.records.values()
-                if record["status"] not in {"deleted", "failed"} and not self._expired(record)
-            ]
-            if len(active) >= 8 or sum(record["owner"] == owner for record in active) >= 2:
-                raise MediaError("media_busy", "Очередь обработки медиа заполнена.")
             self.check_disk(content_length)
             job_id = uuid4().hex
             directory = self.root / job_id
@@ -78,6 +112,8 @@ class MediaStore:
 
     def submit(self, job_id: str, owner: str, key: str, received: float, expires: float) -> None:
         with self.lock:
+            if self._cancelled(owner, key):
+                raise MediaError("expired", "Задание обработки удалено.")
             record = {
                 "owner": owner, "key": key, "received_at": received, "expires_at": expires,
                 "status": "queued", "metadata": None, "segments": [], "error": None,
@@ -126,6 +162,19 @@ class MediaStore:
             self._delete(job_id, record)
             return self.active == job_id
 
+    def request_delete_by_key(self, owner: str, key: str) -> tuple[str | None, bool]:
+        """Delete an idempotent job even when its submit response was lost."""
+        with self.lock:
+            marker_expires = time.time() + RETENTION_SECONDS + 3 * 60 * 60
+            self.cancelled_keys[(owner, key)] = marker_expires
+            self._save_cancelled_key(owner, key, marker_expires)
+            for job_id, record in self.records.items():
+                if record["owner"] == owner and record["key"] == key:
+                    if record["status"] != "deleted":
+                        self._delete(job_id, record)
+                    return job_id, self.active == job_id
+            return None, False
+
     def deletion_pending(self, job_id: str) -> bool:
         with self.lock:
             return self.active == job_id
@@ -144,6 +193,12 @@ class MediaStore:
 
     def expire(self) -> None:
         with self.lock:
+            now = time.time()
+            for owner, key in list(self.cancelled_keys):
+                if self.cancelled_keys[(owner, key)] <= now:
+                    self.cancelled_keys.pop((owner, key), None)
+                    digest = sha256((owner + "\0" + key).encode("utf-8")).hexdigest()
+                    (self.root / f"cancelled-{digest}.json").unlink(missing_ok=True)
             for job_id, record in list(self.records.items()):
                 if self._expired(record):
                     if self.active == job_id:
@@ -174,6 +229,8 @@ class MediaStore:
             return False
         job_id, record = job
         directory = self.root / job_id
+        logger.info("media_processing_started", extra={"event": "media.processing_started",
+                    "recording_id": record.get("key"), "job_key": job_id, "stage": "media"})
 
         def stopped() -> bool:
             with self.lock:
@@ -184,10 +241,18 @@ class MediaStore:
             metadata, segments = process(directory / "source.media", directory, self.tools, stopped)
         except ProcessingStopped:
             error = {"code": "media_interrupted", "message": "Обработка медиа была прервана."}
+            logger.info("media_processing_interrupted", extra={"event": "media.processing_interrupted",
+                        "recording_id": record.get("key"), "job_key": job_id, "stage": "media"})
         except MediaError as exc:
             error = {"code": exc.code, "message": str(exc)}
+            logger.exception("media_processing_failed", extra={"event": "media.processing_failed",
+                              "recording_id": record.get("key"), "job_key": job_id,
+                              "stage": "media", "error_type": type(exc).__name__})
         except (OSError, ValueError):
             error = {"code": "media_error", "message": "Ошибка хранения или обработки медиа."}
+            logger.exception("media_processing_failed", extra={"event": "media.processing_failed",
+                              "recording_id": record.get("key"), "job_key": job_id,
+                              "stage": "media", "error_type": "processing_error"})
         finally:
             with self.lock:
                 self.active = None
@@ -205,5 +270,12 @@ class MediaStore:
                 else:
                     record.update(status="ready", metadata=metadata, segments=segments)
                     self._save(job_id, record)
+                    logger.info("media_processing_completed", extra={"event": "media.processing_completed",
+                                "recording_id": record.get("key"), "job_key": job_id,
+                                "stage": "media", "segment_count": len(segments)})
+                if error is not None and record["status"] == "failed":
+                    logger.error("media_job_failed", extra={"event": "media.job_failed",
+                                 "recording_id": record.get("key"), "job_key": job_id,
+                                 "stage": "media", "error_type": error["code"]})
                     (directory / "source.media").unlink(missing_ok=True)
         return True

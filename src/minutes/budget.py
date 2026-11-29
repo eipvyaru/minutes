@@ -1,7 +1,7 @@
 """Transactional reservation of physical provider attempts in kopecks."""
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
 import sqlite3
@@ -22,6 +22,9 @@ class Authorization:
     base: int
     retries: int
     reserve: int
+    no_cap: bool = False
+    unlimited_attempts: bool = False
+    no_expiry: bool = False
 
 
 class BudgetDenied(RuntimeError):
@@ -44,7 +47,10 @@ class BudgetLedger:
                     max_kopecks INTEGER NOT NULL CHECK (max_kopecks > 0),
                     base INTEGER NOT NULL CHECK (base >= 0),
                     retries INTEGER NOT NULL CHECK (retries >= 0),
-                    reserve INTEGER NOT NULL CHECK (reserve >= 0)
+                    reserve INTEGER NOT NULL CHECK (reserve >= 0),
+                    no_cap INTEGER NOT NULL DEFAULT 0 CHECK (no_cap IN (0, 1)),
+                    unlimited_attempts INTEGER NOT NULL DEFAULT 0 CHECK (unlimited_attempts IN (0, 1)),
+                    no_expiry INTEGER NOT NULL DEFAULT 0 CHECK (no_expiry IN (0, 1))
                 )
             """)
             db.execute("""
@@ -67,6 +73,13 @@ class BudgetLedger:
             columns = {row[1] for row in db.execute("PRAGMA table_info(paid_attempts)")}
             if "request_id" not in columns:
                 db.execute("ALTER TABLE paid_attempts ADD COLUMN request_id TEXT")
+            auth_columns = {row[1] for row in db.execute("PRAGMA table_info(paid_authorizations)")}
+            if "no_cap" not in auth_columns:
+                db.execute("ALTER TABLE paid_authorizations ADD COLUMN no_cap INTEGER NOT NULL DEFAULT 0")
+            if "unlimited_attempts" not in auth_columns:
+                db.execute("ALTER TABLE paid_authorizations ADD COLUMN unlimited_attempts INTEGER NOT NULL DEFAULT 0")
+            if "no_expiry" not in auth_columns:
+                db.execute("ALTER TABLE paid_authorizations ADD COLUMN no_expiry INTEGER NOT NULL DEFAULT 0")
 
     def attach_request_id(self, attempt: str, request_id: str):
         if not request_id or len(request_id) > 200:
@@ -84,10 +97,10 @@ class BudgetLedger:
             raise ValueError("unknown budget scope")
         with closing(sqlite3.connect(self.database, timeout=10)) as db:
             row = db.execute("""
-                SELECT id,scope,starts_at,ends_at,max_kopecks,base,retries,reserve
+                SELECT id,scope,starts_at,ends_at,max_kopecks,base,retries,reserve,no_cap,unlimited_attempts,no_expiry
                 FROM paid_authorizations WHERE scope=?
             """, (scope,)).fetchone()
-        return Authorization(*row) if row else None
+        return Authorization(*row[:8], bool(row[8]), bool(row[9]), bool(row[10])) if row else None
 
     def authorize(self, auth: Authorization):
         """Persist one explicit OWNER decision for this release and scope."""
@@ -102,6 +115,13 @@ class BudgetLedger:
             or not 0 < auth.max_kopecks <= RELEASE_CAP_KOPECKS
             or not all(type(value) is int and value >= 0
                        for value in (auth.base, auth.retries, auth.reserve))
+            or type(auth.no_cap) is not bool
+            or type(auth.unlimited_attempts) is not bool
+            or type(auth.no_expiry) is not bool
+            or (auth.no_cap and auth.scope != "INTERACTIVE")
+            or (auth.unlimited_attempts and auth.scope != "INTERACTIVE")
+            or (auth.no_expiry and (auth.scope != "INTERACTIVE" or not auth.no_cap
+                                    or not auth.unlimited_attempts))
         ):
             raise BudgetDenied("invalid authorization")
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
@@ -116,23 +136,92 @@ class BudgetLedger:
                 raise BudgetDenied("legacy attempts conflict with authorization")
             db.execute("""
                 INSERT INTO paid_authorizations
-                    (id, scope, starts_at, ends_at, max_kopecks, base, retries, reserve)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, scope, starts_at, ends_at, max_kopecks, base, retries, reserve, no_cap,
+                     unlimited_attempts, no_expiry)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT DO NOTHING
             """, (
                 auth.id, auth.scope, auth.starts_at, auth.ends_at, auth.max_kopecks,
-                auth.base, auth.retries, auth.reserve,
+                auth.base, auth.retries, auth.reserve, int(auth.no_cap), int(auth.unlimited_attempts),
+                int(auth.no_expiry),
             ))
-            self._require_authorization(db, auth)
+            try:
+                self._require_authorization(db, auth)
+            except BudgetDenied:
+                existing = db.execute("""
+                    SELECT id, scope, starts_at, ends_at, max_kopecks, base, retries, reserve, no_cap,
+                        unlimited_attempts, no_expiry
+                    FROM paid_authorizations WHERE scope=?
+                """, (auth.scope,)).fetchone()
+                if existing is None:
+                    raise
+                registered = Authorization(*existing[:8], bool(existing[8]), bool(existing[9]), bool(existing[10]))
+                no_cap_upgrade = (
+                    auth.no_cap and auth.scope == "INTERACTIVE"
+                    and registered == Authorization(
+                        auth.id, auth.scope, auth.starts_at, auth.ends_at, auth.max_kopecks,
+                        auth.base, auth.retries, auth.reserve, False, auth.unlimited_attempts,
+                    )
+                )
+                unlimited_attempts_upgrade = (
+                    auth.unlimited_attempts and auth.scope == "INTERACTIVE"
+                    and registered == replace(auth, unlimited_attempts=False)
+                )
+                no_expiry_upgrade = (
+                    auth.no_expiry and auth.scope == "INTERACTIVE" and auth.no_cap
+                    and auth.unlimited_attempts
+                    and registered == replace(auth, no_expiry=False)
+                )
+                automation_cap_upgrade = (
+                    not auth.no_cap and auth.scope == "AUTOMATED_TESTS"
+                    and auth.max_kopecks == RELEASE_CAP_KOPECKS
+                    and auth.max_kopecks > registered.max_kopecks
+                    and replace(auth, max_kopecks=registered.max_kopecks) == registered
+                )
+                if not (no_cap_upgrade or unlimited_attempts_upgrade or no_expiry_upgrade
+                        or automation_cap_upgrade):
+                    raise
+                if db.execute("SELECT 1 FROM paid_attempts WHERE authorization=? AND actual IS NULL LIMIT 1",
+                              (auth.id,)).fetchone():
+                    raise BudgetDenied("cannot change authorization with an unreconciled provider charge")
+                if no_cap_upgrade:
+                    db.execute("UPDATE paid_authorizations SET no_cap=1 WHERE id=?", (auth.id,))
+                elif unlimited_attempts_upgrade:
+                    db.execute("UPDATE paid_authorizations SET unlimited_attempts=1 WHERE id=?", (auth.id,))
+                elif no_expiry_upgrade:
+                    db.execute("UPDATE paid_authorizations SET no_expiry=1 WHERE id=?", (auth.id,))
+                else:
+                    db.execute("UPDATE paid_authorizations SET max_kopecks=? WHERE id=?",
+                               (auth.max_kopecks, auth.id))
+                self._require_authorization(db, auth)
 
     @staticmethod
     def _require_authorization(db: sqlite3.Connection, auth: Authorization):
         row = db.execute("""
-            SELECT id, scope, starts_at, ends_at, max_kopecks, base, retries, reserve
+            SELECT id, scope, starts_at, ends_at, max_kopecks, base, retries, reserve, no_cap,
+                unlimited_attempts, no_expiry
             FROM paid_authorizations WHERE id = ?
         """, (auth.id,)).fetchone()
         if row is None or Authorization(*row) != auth:
             raise BudgetDenied("authorization was not registered or differs from the registered decision")
+
+    def remove_interactive_expiry(self) -> bool:
+        """Persist OWNER-approved no-expiry for the already unlimited app scope."""
+        with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""
+                SELECT id,no_cap,unlimited_attempts,no_expiry FROM paid_authorizations
+                WHERE scope='INTERACTIVE'
+            """).fetchone()
+            if row is None or row[3]:
+                return False
+            if not row[1] or not row[2]:
+                raise BudgetDenied("interactive authorization is not approved for unlimited use")
+            if db.execute("SELECT 1 FROM paid_attempts WHERE authorization=? AND actual IS NULL LIMIT 1",
+                          (row[0],)).fetchone():
+                raise BudgetDenied("cannot extend authorization with an unreconciled provider charge")
+            return db.execute("UPDATE paid_authorizations SET no_expiry=1 WHERE id=? AND no_expiry=0",
+                              (row[0],)).rowcount == 1
 
     def reserve(
         self, auth: Authorization, operation: str, bucket: str, upper_kopecks: int,
@@ -145,7 +234,7 @@ class BudgetLedger:
             db.execute("BEGIN IMMEDIATE")
             self._require_authorization(db, auth)
             now = time.time()
-            if not auth.starts_at <= now < auth.ends_at:
+            if now < auth.starts_at or (not auth.no_expiry and now >= auth.ends_at):
                 raise BudgetDenied("authorization is inactive")
             if db.execute("SELECT 1 FROM paid_attempts WHERE authorization=? AND actual IS NULL LIMIT 1",
                           (auth.id,)).fetchone():
@@ -154,20 +243,24 @@ class BudgetLedger:
                 SELECT count(*), count(*) - count(actual)
                 FROM paid_attempts WHERE authorization = ? AND scope = ? AND operation = ?
             """, (auth.id, auth.scope, operation)).fetchone()
-            if unknown or (operation_attempts != 1 if bucket == "retry" else operation_attempts != 0):
+            if unknown or (not auth.unlimited_attempts
+                           and (operation_attempts != 1 if bucket == "retry" else operation_attempts != 0)):
                 raise BudgetDenied("operation has unresolved spend or exhausted attempts")
             used, amount = db.execute("""
                 SELECT coalesce(sum(bucket = ?), 0), coalesce(sum(coalesce(actual, reserved)), 0)
                 FROM paid_attempts WHERE authorization = ? AND scope = ?
             """, (bucket, auth.id, auth.scope)).fetchone()
-            if used >= limits[bucket] or amount + upper_kopecks > auth.max_kopecks:
+            if ((not auth.unlimited_attempts and used >= limits[bucket])
+                    or (not auth.no_cap and amount + upper_kopecks > auth.max_kopecks)):
                 raise BudgetDenied("authorized attempt or expense limit reached")
             release_amount, overrun = db.execute("""
                 SELECT coalesce(sum(coalesce(actual, reserved)), 0),
                     coalesce(max(actual > reserved), 0)
-                FROM paid_attempts
+                FROM paid_attempts WHERE scope='AUTOMATED_TESTS'
             """).fetchone()
-            if overrun or release_amount + upper_kopecks > RELEASE_CAP_KOPECKS:
+            if auth.scope == "AUTOMATED_TESTS" and (
+                overrun or release_amount + upper_kopecks > RELEASE_CAP_KOPECKS
+            ):
                 raise BudgetDenied("release expense limit reached or reserved cost exceeded")
             db.execute("""
                 INSERT INTO paid_attempts
@@ -183,9 +276,10 @@ class BudgetLedger:
             row = db.execute("""
                 UPDATE paid_attempts SET actual = ?
                 WHERE id = ? AND (actual IS NULL OR actual = ?)
-                RETURNING reserved
+                RETURNING reserved, authorization, scope
             """, (actual_kopecks, attempt, actual_kopecks)).fetchone()
             if row is None:
                 raise ValueError("unknown attempt or conflicting settlement")
-        if actual_kopecks > row[0]:
+            auth = db.execute("SELECT no_cap FROM paid_authorizations WHERE id=?", (row[1],)).fetchone()
+        if actual_kopecks > row[0] and not (auth and auth[0] and row[2] == "INTERACTIVE"):
             raise BudgetDenied("provider charge exceeded the reserved bound")

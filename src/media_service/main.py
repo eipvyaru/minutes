@@ -18,14 +18,16 @@ from python_multipart import MultipartParser
 from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import parse_options_header
 from starlette.requests import ClientDisconnect
+from uuid import uuid4
 
 from .processing import MAX_UPLOAD_BYTES, MediaError, Tools
 from .store import MediaStore, RETENTION_SECONDS
+from minutes.observability import configure_logging
 
 MAX_ENVELOPE = MAX_UPLOAD_BYTES + 65_536
 ERROR_STATUS = {
     "unauthorized": 401, "invalid_upload": 400, "empty_file": 422,
-    "file_too_large": 413, "media_busy": 429, "low_disk": 507,
+    "file_too_large": 413, "low_disk": 507,
     "not_found": 404, "expired": 410, "media_unavailable": 503,
 }
 
@@ -170,6 +172,7 @@ def _configured_clients() -> dict[str, str]:
 
 
 def create_app() -> FastAPI:
+    logger = configure_logging("media", Path(os.environ["MEDIA_DATA_DIR"]) / "logs")
     clients = _configured_clients()
     tools = Tools(os.environ.get("FFMPEG_BIN", "ffmpeg"), os.environ.get("FFPROBE_BIN", "ffprobe"))
     root = Path(os.environ["MEDIA_DATA_DIR"])
@@ -194,6 +197,27 @@ def create_app() -> FastAPI:
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+    @app.middleware("http")
+    async def audit_requests(request: Request, call_next):
+        request_id = uuid4().hex
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception("media_request_unhandled_exception", extra={
+                "event": "http.exception", "request_id": request_id,
+                "method": request.method, "path": request.url.path,
+                "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+            })
+            raise
+        extra = {"event": "http.request", "request_id": request_id,
+                 "method": request.method, "path": request.url.path,
+                 "status_code": response.status_code,
+                 "duration_ms": round((time.perf_counter() - started) * 1000, 2)}
+        log = logger.error if response.status_code >= 500 else logger.warning if response.status_code >= 400 else logger.info
+        log("request_completed", extra=extra)
+        return response
+
     def authenticate(x_media_token: str = Header(default="")) -> str:
         for owner, token in clients.items():
             if x_media_token.isascii() and compare_digest(x_media_token, token):
@@ -202,6 +226,9 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(MediaError)
     async def handle_error(request: Request, error: MediaError):
+        logger.warning("media_request_rejected", extra={"event": "media.request_rejected",
+                      "method": request.method, "path": request.url.path,
+                      "error_type": error.code})
         return JSONResponse(
             {"error": {"code": error.code, "message": str(error)}},
             status_code=ERROR_STATUS.get(error.code, 422), headers={"Cache-Control": "no-store"},
@@ -226,6 +253,7 @@ def create_app() -> FastAPI:
         if size < 0 or size > MAX_ENVELOPE:
             raise MediaError("file_too_large", "Размер файла превышает 2 ГБ.")
         async with receive_lock:
+            store.ensure_key_active(owner, idempotency_key)
             if job_id := store.existing(owner, idempotency_key):
                 return {"job_id": job_id}
             if not tools.ready() or request.app.state.worker.done():
@@ -253,6 +281,22 @@ def create_app() -> FastAPI:
     @app.delete("/v1/media/jobs/{job_id}", status_code=204)
     async def delete(job_id: str, owner: str = Depends(authenticate)):
         pending = await asyncio.to_thread(store.request_delete, owner, job_id)
+        if pending:
+            deadline = time.monotonic() + 10
+            while await asyncio.to_thread(store.deletion_pending, job_id):
+                if time.monotonic() >= deadline:
+                    return Response(status_code=202)
+                await asyncio.sleep(0.1)
+        return Response(status_code=204)
+
+    @app.delete("/v1/media/jobs/idempotency/{key}", status_code=204)
+    async def delete_by_idempotency_key(key: str, owner: str = Depends(authenticate)):
+        # Serialize with upload submission so a lost POST response cannot leave
+        # an orphan created after this cleanup request has already completed.
+        async with receive_lock:
+            job_id, pending = await asyncio.to_thread(store.request_delete_by_key, owner, key)
+        if job_id is None:
+            return Response(status_code=204)
         if pending:
             deadline = time.monotonic() + 10
             while await asyncio.to_thread(store.deletion_pending, job_id):

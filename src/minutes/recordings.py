@@ -32,13 +32,20 @@ class Recordings:
                 db.execute("ALTER TABLE recordings ADD COLUMN duration_seconds INTEGER NOT NULL DEFAULT 0")
             if "has_video" not in columns:
                 db.execute("ALTER TABLE recordings ADD COLUMN has_video INTEGER NOT NULL DEFAULT 0")
+            if "media_segments_json" not in columns:
+                db.execute("ALTER TABLE recordings ADD COLUMN media_segments_json TEXT")
+            if "analysis_scope" not in columns:
+                db.execute("ALTER TABLE recordings ADD COLUMN analysis_scope TEXT NOT NULL DEFAULT 'INTERACTIVE'")
 
-    def create(self, filename: str):
+    def create(self, filename: str, analysis_scope: str = "INTERACTIVE"):
+        if analysis_scope not in {"INTERACTIVE", "UNAUTHORIZED_AUTOMATION"}:
+            raise ValueError("invalid analysis scope")
         identifier = uuid4().hex
         now = time.time()
         with closing(self.connect()) as db, db:
-            db.execute("INSERT INTO recordings(id,filename,created,expires,status) VALUES(?,?,?,?,?)",
-                       (identifier, filename, now, now + 48 * 3600, "RECEIVING"))
+            db.execute("""INSERT INTO recordings
+                (id,filename,created,expires,status,analysis_scope) VALUES(?,?,?,?,?,?)""",
+                (identifier, filename, now, now + 48 * 3600, "RECEIVING", analysis_scope))
         return identifier
 
     def mark_received(self, identifier: str) -> bool:
@@ -58,6 +65,7 @@ class Recordings:
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute("""
                 SELECT recordings.*, jobs.stage AS job_stage, jobs.state AS job_state,
+                    jobs.failures AS job_failures, jobs.available_at AS job_available_at,
                     (SELECT count(*) FROM transcript_segments AS s WHERE s.recording=recordings.id)
                         AS completed_segments
                 FROM recordings LEFT JOIN jobs ON jobs.job_key=recordings.id || ':initial'
@@ -70,7 +78,7 @@ class Recordings:
             return dict(row) if row else None
 
     def update(self, identifier, **values):
-        allowed = {"status", "error", "media_job", "segment_count", "instruction", "minutes_json", "document", "pending_instruction", "duration_seconds", "has_video"}
+        allowed = {"status", "error", "media_job", "segment_count", "instruction", "minutes_json", "document", "pending_instruction", "duration_seconds", "has_video", "media_segments_json"}
         if not values or not values.keys() <= allowed:
             raise ValueError("invalid recording update")
         with closing(self.connect()) as db, db:

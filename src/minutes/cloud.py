@@ -126,12 +126,12 @@ class CloudService:
             ]
 
     @staticmethod
-    def _enqueue(db, kind, locator, item, account=None):
+    def _enqueue(db, kind, locator, item, account=None, analysis_scope="INTERACTIVE"):
         identifier = uuid4().hex
         now = time.time()
         db.execute("""
-            INSERT INTO recordings(id,filename,created,expires,status) VALUES(?,?,?,?,?)
-        """, (identifier, item["name"], now, now + 48 * 3600, "RECEIVING"))
+            INSERT INTO recordings(id,filename,created,expires,status,analysis_scope) VALUES(?,?,?,?,?,?)
+        """, (identifier, item["name"], now, now + 48 * 3600, "RECEIVING", analysis_scope))
         db.execute("""
             INSERT INTO cloud_imports VALUES (?,?,?,?,?,?,?,?)
         """, (
@@ -225,7 +225,8 @@ class CloudService:
 
         self.ledger.observe(
             account, items,
-            lambda db, item: self._enqueue(db, "private", item["path"], item, account),
+            lambda db, item: self._enqueue(db, "private", item["path"], item, account,
+                                           analysis_scope="INTERACTIVE"),
             guard=schedule,
         )
 
@@ -255,7 +256,11 @@ class CloudService:
         directory.mkdir(parents=True, exist_ok=True)
         source, partial = directory / "source", directory / "source.cloud.part"
         if source.is_file() and source.stat().st_size == info["size"]:
-            return source.stat().st_mtime
+            if not any(info[key] for key in ("sha256", "md5")):
+                return source.stat().st_mtime
+            if self._matches_hashes(source, info):
+                return source.stat().st_mtime
+            source.unlink(missing_ok=True)
         try:
             with self._api() as client:
                 disk = YandexDisk(client, self.token)
@@ -273,36 +278,89 @@ class CloudService:
             self._download(identifier, href, partial, info)
             partial.replace(source)
             return source.stat().st_mtime
-        except (httpx.HTTPError, ValueError, KeyError) as error:
+        except CloudError as error:
+            if error.code in {"source_changed", "size_changed"}:
+                partial.unlink(missing_ok=True)
+            raise
+        except httpx.HTTPError as error:
+            # Keep the durable partial on transport interruption. The next worker
+            # attempt validates and resumes it with an HTTP Range request.
             raise _cloud_error(error) from None
-        finally:
+        except (ValueError, KeyError) as error:
             partial.unlink(missing_ok=True)
+            raise _cloud_error(error) from None
 
     def _download(self, identifier, href, partial, info):
         expected = info["size"]
         reserve = 256 * 1024 * 1024
-        if shutil.disk_usage(partial.parent).free < expected + reserve:
-            raise CloudError(507, "low_disk", "Недостаточно места для загрузки.")
         hashes = {key: hashlib.new(key, usedforsecurity=False) for key in ("sha256", "md5") if info[key]}
+        offset = partial.stat().st_size if partial.is_file() else 0
+        if offset > expected:
+            partial.unlink(missing_ok=True)
+            offset = 0
+        if offset == expected:
+            if hashes and self._matches_hashes(partial, info):
+                self._check_transfer(identifier, partial, expected, expected, reserve)
+                return
+            partial.unlink(missing_ok=True)
+            offset = 0
+            hashes = {key: hashlib.new(key, usedforsecurity=False) for key in hashes}
+        elif offset and hashes:
+            with partial.open("rb") as existing:
+                for block in iter(lambda: existing.read(1024 * 1024), b""):
+                    for digest in hashes.values():
+                        digest.update(block)
+        elif offset:
+            # Without a trusted provider checksum, a partial cannot be bound to
+            # the current resource version. Restart rather than splice editions.
+            partial.unlink(missing_ok=True)
+            offset = 0
+        if shutil.disk_usage(partial.parent).free < expected - offset + reserve:
+            raise CloudError(507, "low_disk", "Недостаточно места для загрузки.")
         last_check = -1.0
         start = time.monotonic()
         with self._transfer_client() as client:
             for hop in range(5):
                 headers = {"Accept-Encoding": "identity"}
+                if offset:
+                    headers["Range"] = f"bytes={offset}-"
                 if hop == 0 and info["kind"] == "private" and YandexDisk.download_accepts_oauth(href):
                     headers["Authorization"] = f"OAuth {self.token}"
                 with client.stream("GET", href, headers=headers) as response:
                     if response.is_redirect:
                         href = YandexDisk._download_url({"href": urljoin(href, response.headers["Location"])})
                         continue
+                    if offset and response.status_code == 416:
+                        partial.unlink(missing_ok=True)
+                        offset = 0
+                        hashes = {key: hashlib.new(key, usedforsecurity=False) for key in hashes}
+                        continue
                     response.raise_for_status()
-                    if response.status_code != 200:
+                    if offset and response.status_code == 200:
+                        # Some Yandex download endpoints ignore Range. Restart safely
+                        # from byte zero instead of appending a full response.
+                        offset = 0
+                        hashes = {key: hashlib.new(key, usedforsecurity=False) for key in hashes}
+                    elif offset and response.status_code == 206:
+                        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",
+                                             response.headers.get("Content-Range", ""))
+                        if (not match or int(match.group(1)) != offset
+                                or int(match.group(2)) != expected - 1
+                                or int(match.group(3)) != expected):
+                            # No bytes were appended. Discard the untrusted prefix
+                            # and retry from byte zero.
+                            partial.unlink(missing_ok=True)
+                            offset = 0
+                            hashes = {key: hashlib.new(key, usedforsecurity=False) for key in hashes}
+                            continue
+                    elif response.status_code != 200:
                         raise CloudError(422, "invalid_download", "Яндекс Диск не вернул полный файл.")
                     length = response.headers.get("Content-Length")
-                    if length is not None and (not length.isdigit() or int(length) != expected):
+                    expected_length = expected - offset
+                    if length is not None and (not length.isdigit() or int(length) != expected_length):
                         raise CloudError(409, "size_changed", "Размер файла на Яндекс Диске изменился.")
-                    total = 0
-                    with partial.open("wb") as output:
+                    total = offset
+                    with partial.open("ab" if offset else "wb") as output:
                         for block in response.iter_raw(chunk_size=256 * 1024):
                             now = time.monotonic()
                             if now - start > DOWNLOAD_SECONDS:
@@ -327,6 +385,17 @@ class CloudService:
             raise CloudError(410, "deleted", "Импорт отменён.")
         if shutil.disk_usage(partial.parent).free < expected - total + reserve:
             raise CloudError(507, "low_disk", "Недостаточно места для загрузки.")
+
+    @staticmethod
+    def _matches_hashes(path, info):
+        hashes = {key: hashlib.new(key, usedforsecurity=False) for key in ("sha256", "md5") if info[key]}
+        if not hashes:
+            return False
+        with path.open("rb") as existing:
+            for block in iter(lambda: existing.read(1024 * 1024), b""):
+                for digest in hashes.values():
+                    digest.update(block)
+        return all(digest.hexdigest() == info[key] for key, digest in hashes.items())
 
     @staticmethod
     def received(db, identifier: str, received_at: float):

@@ -13,10 +13,21 @@ from minutes.recordings import Recordings
 from minutes.transcripts import Transcripts
 
 
-BODY = b"synthetic cloud fixture"
+BODY = b"synthetic cloud fixture" * 15_000
+INTERRUPT_AT = 300 * 1024
+PARTIAL_SIZE = 256 * 1024
 LINK = "https://disk.yandex.ru/d/example"
 DOWNLOAD = "https://downloader.dst.yandex.ru/disk/example"
 STORAGE = "https://one.storage.yandex.net/example"
+
+
+class InterruptedStream(httpx.SyncByteStream):
+    def __iter__(self):
+        yield BODY[:INTERRUPT_AT]
+        raise httpx.ReadError("synthetic connection drop")
+
+    def close(self):
+        pass
 
 
 def file_entry(name, identifier, *, path=None):
@@ -36,6 +47,9 @@ class FakeCloud(CloudService):
         self.allow_public_download = True
         self.redirect = STORAGE
         self.api_failure = None
+        self.interrupt_once = False
+        self.range_status = 206
+        self.invalid_range = False
 
     def _api(self):
         return httpx.Client(base_url=API, transport=httpx.MockTransport(self.respond))
@@ -69,9 +83,27 @@ class FakeCloud(CloudService):
         }})
 
     def transfer(self, request):
-        self.transfer_calls.append((str(request.url), request.headers.get("Authorization")))
+        range_header = request.headers.get("Range")
+        self.transfer_calls.append((str(request.url), request.headers.get("Authorization"), range_header))
         if str(request.url) == DOWNLOAD:
             return httpx.Response(302, headers={"Location": self.redirect})
+        if self.interrupt_once:
+            self.interrupt_once = False
+            return httpx.Response(200, headers={"Content-Length": str(len(BODY))},
+                                  stream=InterruptedStream())
+        if range_header:
+            offset = int(range_header.removeprefix("bytes=").removesuffix("-"))
+            tail = BODY[offset:]
+            if self.range_status == 416:
+                return httpx.Response(416)
+            if self.range_status == 200:
+                return httpx.Response(200, headers={"Content-Length": str(len(BODY))},
+                                      stream=httpx.ByteStream(BODY))
+            return httpx.Response(206, headers={
+                "Content-Length": str(len(tail)),
+                "Content-Range": (f"bytes {offset + 1}-{len(BODY)-1}/{len(BODY)}" if self.invalid_range
+                                  else f"bytes {offset}-{len(BODY)-1}/{len(BODY)}"),
+            }, stream=httpx.ByteStream(tail))
         return httpx.Response(200, headers={"Content-Length": str(len(BODY))},
                               stream=httpx.ByteStream(BODY))
 
@@ -103,7 +135,7 @@ class CloudTests(unittest.TestCase):
             job, "media", write=lambda db: self.cloud.received(db, identifier, received),
         )
         self.assertEqual(self.recordings.get(identifier)["status"], "RECEIVED")
-        self.assertEqual(self.cloud.transfer_calls, [(DOWNLOAD, None), (STORAGE, None)])
+        self.assertEqual(self.cloud.transfer_calls, [(DOWNLOAD, None, None), (STORAGE, None, None)])
 
     def test_oauth_pagination_and_uncredentialed_redirect(self):
         self.cloud.files = [
@@ -116,16 +148,76 @@ class CloudTests(unittest.TestCase):
         identifier = self.cloud.import_private(files[1]["resource_id"])
         self.cloud.receive(identifier, self.data / identifier)
         self.assertEqual(self.cloud.transfer_calls, [
-            (DOWNLOAD, "OAuth fixture-token"), (STORAGE, None),
+            (DOWNLOAD, "OAuth fixture-token", None), (STORAGE, None, None),
         ])
         self.assertNotIn("path", files[1])
+
+    def test_download_resumes_partial_after_connection_drop(self):
+        identifier = self.cloud.import_public(LINK)
+        directory = self.data / identifier
+        self.cloud.interrupt_once = True
+        with self.assertRaises(CloudError) as raised:
+            self.cloud.receive(identifier, directory)
+        self.assertEqual(raised.exception.code, "unavailable")
+        partial = directory / "source.cloud.part"
+        self.assertEqual(partial.read_bytes(), BODY[:PARTIAL_SIZE])
+
+        received = self.cloud.receive(identifier, directory)
+        self.assertTrue(received)
+        self.assertEqual((directory / "source").read_bytes(), BODY)
+        self.assertFalse(partial.exists())
+        self.assertEqual(self.cloud.transfer_calls[-2:], [
+            (DOWNLOAD, None, f"bytes={PARTIAL_SIZE}-"),
+            (STORAGE, None, f"bytes={PARTIAL_SIZE}-"),
+        ])
+
+    def test_resume_without_checksum_restarts_from_zero(self):
+        identifier = self.cloud.import_public(LINK)
+        with closing(self.cloud._connect()) as db, db:
+            db.execute("UPDATE cloud_imports SET sha256=NULL, md5=NULL WHERE recording=?", (identifier,))
+        info = self.cloud._receiving(identifier)
+        directory = self.data / identifier
+        directory.mkdir()
+        partial = directory / "source.cloud.part"
+        partial.write_bytes(BODY[:PARTIAL_SIZE])
+        self.cloud._download(identifier, DOWNLOAD, partial, info)
+        self.assertEqual([call[2] for call in self.cloud.transfer_calls if call[0] == STORAGE], [None])
+        self.assertEqual(partial.read_bytes(), BODY)
+
+    def test_range_rejection_and_bad_content_range_restart_from_zero(self):
+        for status, invalid in ((416, False), (206, True)):
+            with self.subTest(status=status, invalid=invalid):
+                self.cloud.transfer_calls.clear()
+                self.cloud.range_status = status
+                self.cloud.invalid_range = invalid
+                identifier = self.cloud.import_public(LINK)
+                directory = self.data / identifier
+                directory.mkdir()
+                partial = directory / "source.cloud.part"
+                partial.write_bytes(BODY[:PARTIAL_SIZE])
+                self.cloud._download(identifier, DOWNLOAD, partial, self.cloud._receiving(identifier))
+                ranges = [call[2] for call in self.cloud.transfer_calls if call[0] == STORAGE]
+                self.assertEqual(ranges, [f"bytes={PARTIAL_SIZE}-", None])
+                self.assertEqual(partial.read_bytes(), BODY)
+                self.cloud.range_status = 206
+                self.cloud.invalid_range = False
+
+    def test_range_ignored_with_200_replaces_partial(self):
+        identifier = self.cloud.import_public(LINK)
+        directory = self.data / identifier
+        directory.mkdir()
+        partial = directory / "source.cloud.part"
+        partial.write_bytes(BODY[:PARTIAL_SIZE])
+        self.cloud.range_status = 200
+        self.cloud._download(identifier, DOWNLOAD, partial, self.cloud._receiving(identifier))
+        self.assertEqual(partial.read_bytes(), BODY)
 
     def test_redirect_to_unexpected_host_aborts_before_request(self):
         identifier = self.cloud.import_public(LINK)
         self.cloud.redirect = "https://external.invalid/unexpected"
         with self.assertRaises(CloudError):
             self.cloud.receive(identifier, self.data / identifier)
-        self.assertEqual(self.cloud.transfer_calls, [(DOWNLOAD, None)])
+        self.assertEqual(self.cloud.transfer_calls, [(DOWNLOAD, None, None)])
         self.assertEqual(list((self.data / identifier).iterdir()), [])
 
     def test_scanner_first_baseline_toggles_and_no_repeat_after_delete(self):

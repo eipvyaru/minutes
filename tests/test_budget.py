@@ -58,6 +58,23 @@ class BudgetTests(unittest.TestCase):
         with self.assertRaises(BudgetDenied):
             self.ledger.reserve(self.auth, "later", "base", 10)
 
+    def test_interactive_no_cap_tracks_actual_cost_without_money_ceiling(self):
+        interactive = replace(self.auth, id="interactive", scope="INTERACTIVE")
+        self.ledger.authorize(interactive)
+        upgrade = replace(interactive, no_cap=True)
+        pending = self.ledger.reserve(interactive, "unsettled", "base", 100)
+        with self.assertRaises(BudgetDenied):
+            self.ledger.authorize(upgrade)
+        self.ledger.settle(pending, 25)
+        self.ledger.authorize(upgrade)
+        interactive = replace(upgrade, unlimited_attempts=True)
+        self.ledger.authorize(interactive)
+        self.assertEqual(self.ledger.get_authorization("INTERACTIVE"), interactive)
+        for _ in range(45):
+            attempt = self.ledger.reserve(interactive, "same-operation", "base", 100)
+            self.ledger.settle(attempt, 25_000)
+        self.assertEqual(self.ledger.get_authorization("INTERACTIVE"), interactive)
+
     def test_authorization_survives_reopening_and_cannot_be_replaced(self):
         first = self.ledger.reserve(self.auth, "first", "base", 70)
         self.ledger.settle(first, 70)
@@ -92,32 +109,52 @@ class BudgetTests(unittest.TestCase):
         with self.assertRaises(BudgetDenied):
             self.ledger.reserve(expired, "analysis", "base", 1)
 
-    def test_release_cap_is_atomic_across_scopes(self):
-        interactive = replace(
-            self.auth, id="interactive", scope="INTERACTIVE", max_kopecks=20_000,
+    def test_owner_can_remove_expiry_from_unlimited_interactive_scope_only(self):
+        now = time.time()
+        expired_interactive = replace(
+            self.auth, id="interactive", scope="INTERACTIVE", starts_at=now - 100,
+            ends_at=now - 50, no_cap=True, unlimited_attempts=True,
         )
-        self.ledger.authorize(interactive)
-        reserved = self.ledger.reserve(interactive, "large", "base", 19_900)
+        self.ledger.authorize(expired_interactive)
+        with self.assertRaises(BudgetDenied):
+            self.ledger.reserve(expired_interactive, "before-extension", "base", 1)
 
-        def attempt(auth):
+        self.assertTrue(self.ledger.remove_interactive_expiry())
+        extended = self.ledger.get_authorization("INTERACTIVE")
+        self.assertTrue(extended.no_expiry)
+        self.assertTrue(self.ledger.reserve(extended, "after-extension", "base", 1))
+        self.assertEqual(self.ledger.get_authorization("AUTOMATED_TESTS"), self.auth)
+        self.assertFalse(self.ledger.get_authorization("AUTOMATED_TESTS").no_expiry)
+
+    def test_automated_release_cap_is_atomic_and_interactive_is_separate(self):
+        scratch = tempfile.TemporaryDirectory(dir=os.environ["MINUTES_TEST_TMP"])
+        self.addCleanup(scratch.cleanup)
+        ledger = BudgetLedger(Path(scratch.name) / "release-cap.db")
+        ledger.initialize()
+        previous = replace(self.auth, id="automated-wide", max_kopecks=10_000)
+        ledger.authorize(previous)
+        prior_attempt = ledger.reserve(previous, "prior", "base", 100)
+        ledger.settle(prior_attempt, 18)
+        automated = replace(previous, max_kopecks=20_000)
+        ledger.authorize(automated)
+
+        def attempt(index):
             try:
-                return self.ledger.reserve(auth, "parallel", "base", 100)
+                return ledger.reserve(automated, f"parallel-{index}", "base", 15_000)
             except BudgetDenied:
                 return None
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(attempt, (self.auth, interactive)))
+            results = list(pool.map(attempt, range(2)))
         self.assertEqual(sum(result is not None for result in results), 1)
-        self.ledger.settle(reserved, 19_899)
-        self.assertTrue(self.ledger.reserve(interactive, "last-kopeck", "base", 1))
-        with self.assertRaises(BudgetDenied):
-            self.ledger.reserve(interactive, "over-cap", "base", 1)
+        interactive = replace(automated, id="interactive", scope="INTERACTIVE", no_cap=True)
+        ledger.authorize(interactive)
+        self.assertTrue(ledger.reserve(interactive, "outside-release-cap", "base", 19_999))
 
-    def test_bound_overrun_globally_freezes_new_reservations(self):
+    def test_automated_bound_overrun_does_not_freeze_interactive_scope(self):
         interactive = replace(self.auth, id="interactive", scope="INTERACTIVE")
         self.ledger.authorize(interactive)
         attempt = self.ledger.reserve(self.auth, "analysis", "base", 50)
         with self.assertRaises(BudgetDenied):
             self.ledger.settle(attempt, 51)
-        with self.assertRaises(BudgetDenied):
-            self.ledger.reserve(interactive, "other", "base", 1)
+        self.assertTrue(self.ledger.reserve(interactive, "other", "base", 1))

@@ -44,6 +44,20 @@ class SegmentWindowsTests(unittest.TestCase):
             self.assertLessEqual(end - start, 60 * SAMPLE_RATE)
 
 
+class PerFileLimitTests(unittest.TestCase):
+    def test_duration_limit_is_applied_to_each_recording(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["MINUTES_TEST_TMP"]) as folder:
+            source = Path(folder) / "too-long.mp3"
+            source.write_bytes(b"fixture")
+            probe = json.dumps({
+                "streams": [{"codec_type": "audio"}],
+                "format": {"format_name": "mp3", "duration": "7201"},
+            }).encode()
+            with patch("media_service.processing._run", return_value=(probe, b"")):
+                with self.assertRaisesRegex(MediaError, "120 минут"):
+                    inspect_media(source, Tools(), lambda: False)
+
+
 class SpoolTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(dir=os.environ["MINUTES_TEST_TMP"])
@@ -88,6 +102,37 @@ class SpoolTests(unittest.TestCase):
         with self.assertRaises(MediaError) as status:
             self.store.status("owner", job_id)
         self.assertEqual(status.exception.code, "expired")
+
+    def test_delete_missing_key_persists_tombstone_against_late_submit(self):
+        now = time.time()
+        self.assertEqual(self.store.request_delete_by_key("owner", "late-key"), (None, False))
+        recovered = MediaStore(self.root, self.tools)
+        with self.assertRaises(MediaError) as deleted:
+            recovered.ensure_key_active("owner", "late-key")
+        self.assertEqual(deleted.exception.code, "expired")
+        job_id, _path = recovered.new_upload("owner")
+        with self.assertRaises(MediaError):
+            recovered.submit(job_id, "owner", "late-key", now, now + 900)
+        recovered.discard_upload(job_id)
+
+    def test_expire_sweeps_old_cancelled_key_tombstones(self):
+        with patch("media_service.store.time.time", return_value=100):
+            self.store.request_delete_by_key("owner", "old-key")
+        marker = next(self.root.glob("cancelled-*.json"))
+        with patch("media_service.store.time.time", return_value=100 + 51 * 3600 + 1):
+            self.store.expire()
+        self.assertFalse(marker.exists())
+
+    def test_media_queue_has_no_total_or_per_owner_job_count_cap(self):
+        jobs = []
+        now = time.time()
+        for owner, count in (("owner", 5), ("other", 5)):
+            for index in range(count):
+                job_id, _path = self.store.new_upload(owner)
+                self.store.submit(job_id, owner, f"{owner}-{index}", now, now + 3600)
+                jobs.append(job_id)
+        self.assertEqual(len(jobs), 10)
+        self.assertEqual(sum(self.store.records[job]["owner"] == "owner" for job in jobs), 5)
 
     def test_ttl_removes_media_on_restart(self):
         now = time.time()
@@ -136,9 +181,14 @@ class MediaApiTests(unittest.TestCase):
             resource = f"{url}/{created.json()['job_id']}"
             self.assertEqual(client.get(resource, headers=other).status_code, 404)
             self.assertEqual(client.get(resource, headers=key_headers).json()["status"], "queued")
-            self.assertEqual(client.delete(resource, headers=key_headers).status_code, 204)
+            self.assertEqual(client.delete(f"{url}/idempotency/recording-v1", headers=key_headers).status_code, 204)
             self.assertEqual(client.get(resource, headers=key_headers).status_code, 410)
             self.assertEqual(client.post(url, headers=key_headers, **payload).status_code, 410)
+            self.assertEqual(client.delete(f"{url}/idempotency/missing-key", headers=key_headers).status_code, 204)
+            late_headers = {**key_headers, "Idempotency-Key": "missing-key"}
+            late = client.post(url, headers=late_headers, files=payload["files"],
+                               data={"profile": "asr", "expires_at": str(time.time() + 900)})
+            self.assertEqual(late.status_code, 410)
             self.assertEqual(list(Path(temporary.name).rglob("*.media")), [])
 
 
