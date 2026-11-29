@@ -15,7 +15,7 @@ from pathlib import Path
 
 import httpx
 
-from minutes.asr import ASRClient
+from minutes.asr import ASRClient, TranscriptionCancelled
 from minutes.jobs import JobQueue
 from minutes.budget import BudgetLedger, BudgetDenied
 from minutes.analysis import AnalysisCancelled, analyze_cancellable, conservative_charge_kopecks
@@ -135,10 +135,12 @@ def run():
     interactive_auth = ledger.get_authorization("INTERACTIVE")
     with httpx.Client(base_url=settings.media_url, timeout=180,
                       headers={"X-Media-Token": settings.media_token}) as media, \
-            httpx.Client(base_url=settings.asr_url, timeout=600) as asr_http, \
             httpx.Client(base_url=os.environ.get("LLM_BASE_URL", "https://api.kodikrouter.ru/v1"),
                          timeout=120, headers={"Authorization": "Bearer " + os.environ.get("LLM_API_KEY", "")}) as llm:
-        asr = ASRClient(asr_http, settings.asr_token)
+        async def transcribe(segment, request_id, identifier):
+            async with httpx.AsyncClient(base_url=settings.asr_url, timeout=600) as client:
+                return await ASRClient(client, settings.asr_token).transcribe_cancellable(
+                    segment, request_id, cancelled=lambda: records.get(identifier) is None)
         while True:
             try:
                 with closing(records.connect()) as db:
@@ -272,7 +274,7 @@ def run():
                     segment = directory / "segment.wav"
                     segment.write_bytes(response.content)
                     try:
-                        text = asr.transcribe(segment, f"{identifier}-{index}")
+                        text = asyncio.run(transcribe(segment, f"{identifier}-{index}", identifier))
                     finally:
                         segment.unlink(missing_ok=True)
                     if row["expires"] <= time.time():
@@ -343,6 +345,10 @@ def run():
                     raise ValueError("Неизвестный этап")
                 logger.info("job_stage_completed", extra={"event": "job.stage_completed",
                             "recording_id": identifier, "job_key": job.key, "stage": job.stage})
+            except TranscriptionCancelled:
+                logger.info("transcription_cancelled", extra={"event": "asr.cancelled",
+                            "recording_id": identifier, "job_key": job.key, "stage": job.stage})
+                continue
             except AnalysisCancelled:
                 # DELETE already fenced the queue lease and removed the card.
                 # The in-flight provider attempt stays unreconciled in the ledger.

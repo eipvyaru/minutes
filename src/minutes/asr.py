@@ -1,7 +1,13 @@
 """Client for the existing shared ASR service."""
 
+import asyncio
+from contextlib import suppress
 from pathlib import Path
 import wave
+
+
+class TranscriptionCancelled(Exception):
+    """The recording was deleted while its ASR request was active."""
 
 
 class ASRClient:
@@ -9,7 +15,8 @@ class ASRClient:
         self.client = client
         self.token = token
 
-    def transcribe(self, path: Path, request_id: str) -> str:
+    @staticmethod
+    def _validate(path: Path):
         if path.stat().st_size > 8 * 1024 * 1024:
             raise ValueError("ASR segment exceeds 8 MiB")
         with wave.open(str(path), "rb") as audio:
@@ -17,11 +24,40 @@ class ASRClient:
                 raise ValueError("ASR requires mono PCM16 at 16 kHz")
             if not 0 < audio.getnframes() <= 60 * 16000:
                 raise ValueError("ASR segment duration outside limits")
+
+    def transcribe(self, path: Path, request_id: str) -> str:
+        self._validate(path)
         with path.open("rb") as stream:
             response = self.client.post(
                 "/transcribe", headers={"X-ASR-Token": self.token, "X-Request-Id": request_id},
                 files={"audio": ("segment.wav", stream, "audio/wav")},
             )
+        return self._transcript(response, request_id)
+
+    async def transcribe_cancellable(self, path: Path, request_id: str, cancelled) -> str:
+        if cancelled():
+            raise TranscriptionCancelled
+        self._validate(path)
+        with path.open("rb") as stream:
+            request = asyncio.create_task(self.client.post(
+                "/transcribe", headers={"X-ASR-Token": self.token, "X-Request-Id": request_id},
+                files={"audio": ("segment.wav", stream, "audio/wav")},
+            ))
+            try:
+                while True:
+                    await asyncio.wait({request}, timeout=0.25)
+                    if cancelled():
+                        raise TranscriptionCancelled
+                    if request.done():
+                        return self._transcript(request.result(), request_id)
+            finally:
+                if not request.done():
+                    request.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await request
+
+    @staticmethod
+    def _transcript(response, request_id: str) -> str:
         payload = response.json()
         if not isinstance(payload, dict):
             raise ValueError("invalid ASR response object")
