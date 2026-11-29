@@ -26,13 +26,20 @@ function activateTab(name){for(const id of ['device','public','yadisk']){const a
 let uploadActive=false,cancellingUpload=false,activeUploadId=null,activeUploadKey=null,uploadAbort=null;
 const fileInput=document.querySelector('#file'),dropZone=document.querySelector('#drop-zone');
 const uploadButton=document.querySelector('#upload'),cancelUploadButton=document.querySelector('#cancel-upload');
+const uploadMessage=document.querySelector('#message');
+function showSelectedFile(){
+  const file=fileInput.files[0];
+  uploadMessage.textContent=file ? 'Выбран файл: '+file.name : '';
+}
+fileInput.addEventListener('change',showSelectedFile);
 for(const eventName of ['dragenter','dragover'])dropZone.addEventListener(eventName,event=>{event.preventDefault();dropZone.classList.add('dragging')});
 for(const eventName of ['dragleave','drop'])dropZone.addEventListener(eventName,event=>{event.preventDefault();dropZone.classList.remove('dragging')});
-dropZone.addEventListener('drop',event=>{if(event.dataTransfer.files.length){fileInput.files=event.dataTransfer.files}});
+dropZone.addEventListener('drop',event=>{if(!uploadActive&&event.dataTransfer.files.length){fileInput.files=event.dataTransfer.files;showSelectedFile()}});
 async function fileDigest(file){const blocks=[];for(let offset=0;offset<file.size;offset+=4*1024*1024){const bytes=await file.slice(offset,offset+4*1024*1024).arrayBuffer();blocks.push(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)))}const joined=new Uint8Array(blocks.length*32);blocks.forEach((block,index)=>joined.set(block,index*32));return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',joined))).map(x=>x.toString(16).padStart(2,'0')).join('')}
 uploadButton.onclick=async()=>{
 if(uploadActive||cancellingUpload)return;
-const file=document.querySelector('#file').files[0];if(!file)return;
+const file=fileInput.files[0];
+if(!file){uploadMessage.textContent='Файл не выбран. Выберите его или перетащите в поле.';return}
 const message=document.querySelector('#message'), progress=document.querySelector('#progress');progress.hidden=false;progress.value=0;uploadActive=true;uploadButton.disabled=true;uploadAbort=new AbortController();
 try{
 message.textContent='Проверяем файл';const digest=await fileDigest(file);const key='minutes-upload-'+file.name+'-'+file.size+'-'+digest;activeUploadKey=key;let id=sessionStorage.getItem(key);
