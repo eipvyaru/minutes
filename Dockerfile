@@ -36,6 +36,7 @@ FROM ffmpeg AS test
 COPY src/ ./src/
 COPY templates/ ./templates/
 COPY tests/ ./tests/
+COPY deploy/scripts/backup_tools.py deploy/scripts/verify_media_contract.py ./deploy/scripts/
 ENV MINUTES_TEST_TMP=/scratch \
     TMPDIR=/scratch
 USER 10001:10001

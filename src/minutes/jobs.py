@@ -48,6 +48,20 @@ class JobQueue:
                 CREATE INDEX IF NOT EXISTS jobs_schedule
                 ON jobs (state, available_at, lease_until, id)
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS worker_heartbeat (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    updated_at REAL NOT NULL
+                )
+            """)
+
+    def heartbeat(self, *, now: float | None = None) -> None:
+        """Persist worker liveness for deployment readiness checks."""
+        with closing(self._connect()) as db, db:
+            db.execute("""
+                INSERT INTO worker_heartbeat(singleton, updated_at) VALUES (1, ?)
+                ON CONFLICT(singleton) DO UPDATE SET updated_at=excluded.updated_at
+            """, (time.time() if now is None else now,))
 
     def enqueue(self, key: str, stage: str) -> int:
         with closing(self._connect()) as db, db:

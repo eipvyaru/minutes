@@ -98,6 +98,10 @@ payload=$work/payload
 mkdir -m 0700 -- "$payload"
 tar -xzf "$private_archive" -C "$payload" --no-same-owner --no-same-permissions
 [[ $(cat "$payload/RELEASE_SHA") == "$sha" ]]
+if [[ $created_media != true ]]; then
+    curl --noproxy '*' -fsS --max-time 5 -o /dev/null http://127.0.0.1:8798/ready
+    python3.12 "$payload/deploy/scripts/verify_media_contract.py" http://127.0.0.1:8798
+fi
 vhost=/etc/nginx/sites-available/minutes.conf
 enabled=/etc/nginx/sites-enabled/minutes.conf
 if [[ -e $enabled || -L $enabled ]]; then
@@ -279,6 +283,8 @@ for identifier, document in db.execute('SELECT id,document FROM recordings WHERE
 db.close()
 PY
 fi
+"$release/.venv/bin/python" "$release/deploy/scripts/backup_tools.py" prune \
+    /var/backups/minutes --keep-days 7
 
 rollback() {
     local exit_status=$?
@@ -332,15 +338,34 @@ curl --retry 12 --retry-delay 1 --retry-connrefused --noproxy '*' -fsS --max-tim
     -o /dev/null http://127.0.0.1:8798/ready
 ln -sfn "$release" "$root/current.new"
 mv -Tf -- "$root/current.new" "$root/current"
-systemctl enable --now minutes.service minutes-worker.service
+systemctl enable minutes.service minutes-worker.service
+systemctl restart minutes.service
+worker_heartbeat_before=$(python3.12 - <<'PY'
+import sqlite3
+try:
+    db = sqlite3.connect('file:/var/lib/minutes/minutes.db?mode=ro', uri=True, timeout=2)
+    try:
+        row = db.execute("SELECT updated_at FROM worker_heartbeat WHERE singleton=1").fetchone()
+        print(row[0] if row else 0)
+    finally:
+        db.close()
+except sqlite3.OperationalError:
+    print(0)
+PY
+)
+systemctl restart minutes-worker.service
 curl --retry 12 --retry-delay 2 --retry-connrefused --noproxy '*' -fsS --max-time 5 \
     -o /dev/null http://127.0.0.1:8797/readyz
 worker_ready=false
 for attempt in $(seq 1 30); do
-    if systemctl is-active --quiet minutes-worker.service && python3.12 - <<'PY'
+    if systemctl is-active --quiet minutes-worker.service \
+        && MINUTES_HEARTBEAT_BEFORE="$worker_heartbeat_before" python3.12 - <<'PY'
 import sqlite3
+import time
 db = sqlite3.connect('file:/var/lib/minutes/minutes.db?mode=ro', uri=True, timeout=2)
-assert db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone()
+heartbeat = db.execute("SELECT updated_at FROM worker_heartbeat WHERE singleton=1").fetchone()
+assert heartbeat and float(__import__('os').environ['MINUTES_HEARTBEAT_BEFORE']) < heartbeat[0]
+assert 0 <= time.time() - heartbeat[0] <= 15
 db.close()
 PY
     then worker_ready=true; break; fi
@@ -353,5 +378,8 @@ systemctl reload nginx
 public_status=$(curl --noproxy '*' --silent --show-error --output /dev/null --write-out '%{http_code}' \
     --max-time 15 https://minutes.ai-run.ru/)
 [[ $public_status == 401 ]]
+deploy_ready_status=$(curl --noproxy '*' --silent --show-error --output /dev/null --write-out '%{http_code}' \
+    --resolve minutes.ai-run.ru:443:127.0.0.1 --max-time 15 https://minutes.ai-run.ru/__deploy_ready)
+[[ $deploy_ready_status == 200 ]]
 trap - ERR
 echo "Deployed $sha; previous $previous; backup $backup"

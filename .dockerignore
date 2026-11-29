@@ -7,6 +7,10 @@
 !templates/**
 !tests/
 !tests/**
+!deploy/
+!deploy/scripts/
+!deploy/scripts/backup_tools.py
+!deploy/scripts/verify_media_contract.py
 **/__pycache__/
 **/*.pyc
 **/.env*

@@ -29,6 +29,13 @@ class JobQueueTests(unittest.TestCase):
         self.assertTrue(self.queue.complete(job, now=12))
         self.assertEqual(self.queue.claim(now=12, lease_seconds=5).key, "recording-2")
 
+    def test_worker_heartbeat_is_singleton_and_refreshes_timestamp(self):
+        self.queue.heartbeat(now=100)
+        self.queue.heartbeat(now=105)
+        with closing(sqlite3.connect(self.database)) as db:
+            rows = db.execute("SELECT singleton, updated_at FROM worker_heartbeat").fetchall()
+        self.assertEqual(rows, [(1, 105.0)])
+
     def test_retry_delay_and_ceiling(self):
         self.queue.enqueue("recording-1", "receiving")
         job = self.queue.claim(now=10, lease_seconds=10)

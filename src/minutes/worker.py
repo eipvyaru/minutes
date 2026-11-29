@@ -87,6 +87,16 @@ def resume_authorized_analyses(database, logger):
     return resumed
 
 
+def heartbeat_worker(queue, logger, stop: Event, *, interval: float = 5):
+    """Keep readiness current even while a long ASR/LLM stage is running."""
+    while not stop.is_set():
+        try:
+            queue.heartbeat()
+        except sqlite3.Error:
+            logger.exception("worker_heartbeat_failed", extra={"event": "worker.heartbeat_failed"})
+        stop.wait(interval)
+
+
 def run():
     settings = Settings.from_environment()
     logger = configure_logging("worker", settings.data / "logs")
@@ -115,6 +125,9 @@ def run():
     cloud.initialize()
     resume_authorized_analyses(database, logger)
     logger.info("worker_ready", extra={"event": "service.ready"})
+    heartbeat_stop = Event()
+    Thread(target=heartbeat_worker, args=(queue, logger, heartbeat_stop),
+           name="worker-heartbeat", daemon=True).start()
     Thread(target=cloud.run_scanner, args=(Event(),), daemon=True).start()
     Thread(target=expire_sources, args=(settings, records, Event()), daemon=True).start()
     # An authorization and its physical attempts must travel together in the

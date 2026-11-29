@@ -44,5 +44,5 @@ wait_for() {
 http_ok='import sys; from urllib.request import urlopen; assert all(urlopen(url, timeout=2).status == 200 for url in sys.argv[1:])'
 wait_for "$app" python -c "$http_ok" http://127.0.0.1:8797/readyz http://127.0.0.1:8797/
 wait_for "$media" python -c "$http_ok" http://127.0.0.1:8798/ready
-wait_for "$worker" python -c 'import sqlite3; assert sqlite3.connect("file:/data/minutes.db?mode=ro", uri=True).execute("SELECT name FROM sqlite_master WHERE name=?", ("jobs",)).fetchone()'
+wait_for "$worker" python -c 'import sqlite3,time; db=sqlite3.connect("file:/data/minutes.db?mode=ro", uri=True); row=db.execute("SELECT updated_at FROM worker_heartbeat WHERE singleton=1").fetchone(); assert row and 0 <= time.time()-row[0] <= 15'
 echo "Container readiness passed"
