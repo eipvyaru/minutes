@@ -1,6 +1,10 @@
 name: Release and deploy
 
 'on':
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/release-readiness.yml'
   workflow_dispatch:
     inputs:
       release_sha:
@@ -21,7 +25,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  register:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - run: echo 'Release workflow registered. Production deploy requires workflow_dispatch.'
+
   prepare:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
