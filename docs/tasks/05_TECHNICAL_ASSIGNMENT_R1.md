@@ -2,7 +2,9 @@
 Редакция 0.3 | 27.11.2026
 
 TASK_ID: DZ07-R1
-REVISION: 3
+REVISION: 4
+
+Решение OWNER для ревизии 4: платный анализ записей в публичном приложении, включая действия анонимных посетителей, разрешён в scope `INTERACTIVE` без лимита расходов, количества попыток и срока действия. Платные попытки и фактические или неизвестные списания учитываются в журнале. Авторизация `AUTOMATED_TESTS` остаётся отдельной с ранее согласованными ограничениями.
 TASK_EXECUTION_MODE: IMPLEMENT_TO_PROD_READY (после проверки DoR)
 STATUS: HANDED_OFF / PENDING_VALIDATION
 Baseline: 01–04 rev0.2, TECH_STACK rev3, 06_DECISIONS, 07_DEPLOYMENT_CICD. Стандарт 1.16.8; STANDARD_REF подтвердить локально.
@@ -23,7 +25,7 @@ Baseline: 01–04 rev0.2, TECH_STACK rev3, 06_DECISIONS, 07_DEPLOYMENT_CICD. С�
 | AC10 | Повторный анализ с инструкцией после TTL без ASR, TXT unchanged; при ошибке старый DOCX сохранён | integration + artifact hashes |
 | AC11 | Удаление карточки отменяет jobs/cleanup; TTL 48ч включая media copies; cloud marker сохраняется | clock-controlled tests, file inventory |
 | AC12 | Scanner baseline, новые при выключении, стабильность, no-repeat даже после удаления/изменения файла, backoff и видимый интервал | mock + real OAuth test |
-| AC13 | TLS/Basic Auth для UI/API/download, CSRF/XSS/SSRF, private service auth, секреты/данные не в Git | negative tests, secret scan, network checks |
+| AC13 | Публичный доступ по HTTPS без регистрации и аутентификации по решению OWNER. Любой посетитель видит все записи, скачивает TXT и DOCX и может удалить любую запись. CSRF/XSS/SSRF, аутентификация внутренних сервисов, секреты и данные исключены из Git | HTTPS smoke без credentials, скачивание и удаление синтетической записи, negative tests, secret scan, network checks |
 | AC14 | Docker local, existing ASR network, dependency parity, no changes to shared model | compose integration evidence |
 | AC15 | push/PR Checks: тест новой функции, сборка пакета и Docker startup, fail blocks CD | GitHub run URLs + SHA |
 | AC16 | OWNER-triggered exact SHA deploy, first install/reuse media, backup/migrations, post-deploy and rollback; повтор без переустановки исправного сервиса | deploy logs, dry-run/isolated rollback, actual postdeploy after authorization |
