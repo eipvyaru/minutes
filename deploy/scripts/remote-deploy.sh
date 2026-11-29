@@ -68,7 +68,7 @@ else
     existing_media=$(readlink -f -- "$media_root/current")
     [[ $existing_media == "$media_root/releases/"* && -d $existing_media ]]
 fi
-[[ -f /etc/minutes/app.env && -f /etc/minutes/htpasswd ]]
+[[ -f /etc/minutes/app.env ]]
 if [[ $created_media == true ]]; then [[ -f /etc/media-service/app.env ]]; fi
 for directory in "$root" /var/lib/minutes /var/backups/minutes; do
     [[ ! -L $directory ]]
@@ -377,7 +377,7 @@ nginx -t
 systemctl reload nginx
 public_status=$(curl --noproxy '*' --silent --show-error --output /dev/null --write-out '%{http_code}' \
     --max-time 15 https://minutes.ai-run.ru/)
-[[ $public_status == 401 ]]
+[[ $public_status == 200 ]]
 deploy_ready_status=$(curl --noproxy '*' --silent --show-error --output /dev/null --write-out '%{http_code}' \
     --resolve minutes.ai-run.ru:443:127.0.0.1 --max-time 15 https://minutes.ai-run.ru/__deploy_ready)
 [[ $deploy_ready_status == 200 ]]
