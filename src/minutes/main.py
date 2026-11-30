@@ -146,10 +146,19 @@ def create_app():
                     total = 0
                 if total > 0:
                     try:
-                        received = partial.stat().st_size
+                        saved = partial.stat()
+                        received = saved.st_size
+                        last_write = saved.st_mtime
                     except FileNotFoundError:
                         received = 0
+                        last_write = row["created"]
                     percent = min(99, received * 100 // total)
+                    row["local_upload"] = {
+                        "received": received,
+                        "total": total,
+                        "paused": (not active_uploads.get(row["id"])
+                                   and time.time() - last_write >= 15),
+                    }
             elif row["status"] == "TRANSCRIBING" and row["segment_count"]:
                 percent = min(99, row["completed_segments"] * 100 // row["segment_count"])
             row["progress_percent"] = percent
