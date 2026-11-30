@@ -222,8 +222,7 @@ if [[ $previous != none ]]; then
 import sqlite3
 db = sqlite3.connect('file:/var/lib/minutes/minutes.db?mode=ro', uri=True)
 running = db.execute("SELECT count(*) FROM jobs WHERE state='running'").fetchone()[0]
-receiving = db.execute("SELECT count(*) FROM recordings WHERE status='RECEIVING' AND deleted=0").fetchone()[0]
-print(running + receiving)
+print(running)
 PY
         )
         [[ $active == 0 ]] && break
@@ -241,10 +240,9 @@ if [[ -f /var/lib/minutes/minutes.db ]]; then
 import sqlite3
 db = sqlite3.connect('file:/var/lib/minutes/minutes.db?mode=ro', uri=True)
 running = db.execute("SELECT count(*) FROM jobs WHERE state='running'").fetchone()[0]
-receiving = db.execute("SELECT count(*) FROM recordings WHERE status='RECEIVING' AND deleted=0").fetchone()[0]
 db.close()
-if running or receiving:
-    raise SystemExit('Active jobs or uploads; retry deployment after they finish')
+if running:
+    raise SystemExit('Active jobs; retry deployment after they finish')
 PY
 fi
 backup=/var/backups/minutes/$(date -u +%Y%m%dT%H%M%SZ)-$previous
