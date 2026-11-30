@@ -114,13 +114,17 @@ def create_app():
             "FAILED": "Ошибка обработки",
         }
         return templates.TemplateResponse(request=request, name="index.html",
-                                          context={"csrf": csrf, "recordings": recordings.list(),
+                                          context={"csrf": csrf, "recordings": listing(),
                                                    "status_names": status_names})
 
     @app.get("/api/v1/recordings")
     def listing():
         rows = recordings.list()
         for row in rows:
+            if (row["status"] == "FAILED_RETRYABLE" and row["job_state"] == "running"
+                    and (row["job_stage"] or "").startswith("asr-")):
+                row["status"] = "TRANSCRIBING"
+                row["error"] = None
             percent = None
             if row["job_stage"] == "cloud" and row["status"] in {"RECEIVING", "FAILED_RETRYABLE"}:
                 directory = data / row["id"]
